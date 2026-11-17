@@ -33,7 +33,8 @@ function createApp() {
   app.use('/contaspagar', require('./routes/contasPagar'));
   app.use('/pedidoscompra', require('./routes/pedidosCompra'));
   app.use('/incineracao', require('./routes/incineracao'));
-    app.use('/incineracaoCompra', require('./routes/incineracaoCompra'));
+  app.use('/incineracaoCompra', require('./routes/incineracaoCompra'));
+  app.use('/saldofornecedor', require('./routes/saldoFornecedor'));
 
   app.use(notFoundHandler);
   app.use(errorHandler);
