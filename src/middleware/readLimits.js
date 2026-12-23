@@ -7,6 +7,27 @@ function parseDate(value) {
   if (Number(value.slice(0,4)) < 1) return null;
   return parsed;
 }
+
+function validatePeriod(req,res,next) {
+  const {dataInicio,dataFim} = req.query;
+  const start = parseDate(dataInicio), end = parseDate(dataFim);
+  if (!start || !end || end < start) return res.status(400).json({success:false,error:'Informe datas reais no formato YYYY-MM-DD e dataFim igual ou posterior a dataInicio.'});
+  const maxDays = intEnv('API_MAX_RANGE_DAYS',7,1,366);
+  const days = Math.round((end-start)/86400000)+1;
+  if (days > maxDays) return res.status(400).json({success:false,error:`Período máximo de ${maxDays} dias por consulta (inclusive). Divida a consulta em janelas menores.`});
+  next();
+}
+
+
+function validateUf(req,res,next) {
+  if (!req.params.uf) return next();
+  const uf = req.params.uf.toUpperCase();
+  if (!Object.hasOwn(getDatabasesPorUf(),uf)) return res.status(400).json({success:false,error:'UF não configurada.'});
+  req.params.uf = uf;
+  next();
+}
+
+
 // Identificadores simples (código, EAN, empresa, fornecedor): sem espaço, aspas ou curinga.
 const ID_RE = /^[A-Za-z0-9._-]{1,30}$/;
 // Lote: cadastro livre no ERP, aceitar caracteres imprimíveis comuns e limitar tamanho.
@@ -75,4 +96,4 @@ function limitReads(req,res,next) {
   req.releaseReadSlot = () => { if (!released) { released = true; active--; } };
   next();
 }
-module.exports = {validateFiltros,validatePaginacao,limitReads,parseDate};
+module.exports = {validateFiltros,validatePaginacao,limitReads,parseDate, validateUf, validatePeriod};

@@ -35,6 +35,8 @@ function createApp() {
   app.use('/incineracao', require('./routes/incineracao'));
   app.use('/incineracaoCompra', require('./routes/incineracaoCompra'));
   app.use('/saldofornecedor', require('./routes/saldoFornecedor'));
+  app.use(require('./routes/pedidosCupons'));
+  app.use('/vendas',require('./routes/vendas'));
 
   app.use(notFoundHandler);
   app.use(errorHandler);
