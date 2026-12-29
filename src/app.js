@@ -37,6 +37,7 @@ function createApp() {
   app.use('/saldofornecedor', require('./routes/saldoFornecedor'));
   app.use(require('./routes/pedidosCupons'));
   app.use('/vendas',require('./routes/vendas'));
+  app.use('/clientes', require('./routes/clientes'));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

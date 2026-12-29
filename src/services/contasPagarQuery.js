@@ -3,8 +3,17 @@ const logger = require('../config/logger');
 const { databaseName, getDatabases } = require('../config/settings');
 
 /**
- * Contas a pagar (MIX-AL.ContasPagar + Fornecedor).
+ * Bases aceitas pelo parâmetro ?base= da rota /contaspagar.
+ * Cada valor corresponde a uma chave de getDatabases() (SQLSERVER_AL_DATABASE / SQLSERVER_SE_DATABASE).
+ */
+const BASES_CONTAS_PAGAR = Object.freeze(['AL', 'SE']);
+const BASE_PADRAO = 'AL';
+
+/**
+ * Contas a pagar ([banco da base].ContasPagar + Fornecedor).
+ * Uma base por chamada: AL ou SE, conforme o parâmetro ?base= (padrão AL).
  * Filtros e paginação sempre como parâmetros SQL; nada da requisição é interpolado.
+ * O nome do banco vem somente da configuração (getDatabases) e é validado por databaseName().
  * Datas de filtro chegam como 'YYYY-MM-DD' (varchar) e são convertidas no SQL (estilo 23).
  *
  * Mapa de colunas (consulta recebida -> API):
@@ -13,9 +22,9 @@ const { databaseName, getDatabases } = require('../config/settings');
  *   [Data Emissão] -> data_emissao | [Data Vencimento] -> data_vencimento
  *   Valor -> valor | [Data Entrada] -> data_entrada
  */
-function buildContasPagarQuery(dbAl) {
-  databaseName(dbAl);
-  const al = `[${dbAl}].dbo`;
+function buildContasPagarQuery(dbName) {
+  databaseName(dbName);
+  const db = `[${dbName}].dbo`;
   return `
 WITH base AS (
     SELECT
@@ -29,8 +38,8 @@ WITH base AS (
         cp.Vencimento_tpg     AS vencimento_dt,
         cp.Valor_tpg          AS valor,
         cp.DataEntrada_Tpg    AS entrada_dt
-    FROM ${al}.ContasPagar cp
-    INNER JOIN ${al}.Fornecedor f
+    FROM ${db}.ContasPagar cp
+    INNER JOIN ${db}.Fornecedor f
         ON f.ID_for = cp.Fornecedor_tpg
     WHERE (@empresa IS NULL OR CAST(cp.Empresa_tpg AS varchar(30)) = @empresa)
       AND (@fornecedor IS NULL OR CAST(cp.Fornecedor_tpg AS varchar(30)) = @fornecedor)
@@ -55,14 +64,20 @@ OPTION (RECOMPILE);
 `;
 }
 
-let sqlCache = null;
-function cachedQuery() {
-  const { AL } = getDatabases();
-  if (!sqlCache || sqlCache.key !== AL) sqlCache = { key: AL, sql: buildContasPagarQuery(AL) };
-  return sqlCache.sql;
+// Uma query em cache por base (AL / SE); refeita se o nome do banco configurado mudar.
+const sqlCache = new Map();
+function cachedQuery(base) {
+  const dbName = getDatabases()[base];
+  const cached = sqlCache.get(base);
+  if (cached && cached.dbName === dbName) return cached.sql;
+  const text = buildContasPagarQuery(dbName);
+  sqlCache.set(base, { dbName, sql: text });
+  return text;
 }
 
 async function buscarContasPagar(filtros, paginacao) {
+  const base = filtros.base ?? BASE_PADRAO;
+  if (!BASES_CONTAS_PAGAR.includes(base)) throw new Error(`Base de contas a pagar inválida: ${base}`);
   const pool = await getPool();
   const request = pool.request();
   request.input('empresa', sql.VarChar(30), filtros.empresa ?? null);
@@ -75,12 +90,12 @@ async function buscarContasPagar(filtros, paginacao) {
   request.input('offset', sql.Int, (paginacao.page - 1) * paginacao.pageSize);
   request.input('pageSize', sql.Int, paginacao.pageSize);
   const start = Date.now();
-  const result = await request.query(cachedQuery());
+  const result = await request.query(cachedQuery(base));
   const rows = result.recordset;
   const total = rows.length ? Number(rows[0].total_registros) : 0;
   for (const row of rows) delete row.total_registros;
-  logger.debug('Consulta contas a pagar', { filtros, ...paginacao, linhas: rows.length, total, durationMs: Date.now() - start });
+  logger.debug('Consulta contas a pagar', { base, filtros, ...paginacao, linhas: rows.length, total, durationMs: Date.now() - start });
   return { rows, total };
 }
 
-module.exports = { buildContasPagarQuery, buscarContasPagar };
+module.exports = { buildContasPagarQuery, buscarContasPagar, BASES_CONTAS_PAGAR };
