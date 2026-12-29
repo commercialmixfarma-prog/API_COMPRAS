@@ -2,10 +2,18 @@ const { getPool, sql } = require('../config/sqlServer');
 const logger = require('../config/logger');
 const { databaseName, getDatabases, UFS_ESTOQUE } = require('../config/settings');
 
+// Coluna de código do produto na tabela Produtos (constante deste arquivo).
+const COL_CODIGO_PRODUTO = 'ID_pro';
+
 /**
- * Consulta de estoque por lote (View_EstoqueLote): UMA execução cobre AL, AL-FILIAL e SE.
+ * Consulta de estoque por lote (View_EstoqueLote), em TRÊS etapas no mesmo lote SQL:
  *
- * Origem dos dados (CTE `base`):
+ *   1) #lotes: a view é lida UMA única vez, só para a empresa da UF pedida.
+ *      A view é lenta (cerca de 25 s para a AL), então nunca é consultada de novo.
+ *   2) #base: #lotes + produtos da planilha sem lote (conferidos contra a #lotes).
+ *   3) Cadastros (Produtos, Fornecedor, planilhas) ligados sobre a #base.
+ *
+ * Origem dos dados:
  *   - tem_lote = 1: lotes da View_EstoqueLote, que só entrega itens com saldo;
  *   - tem_lote = 0: produtos da planilha da UF sem nenhum lote na view. Saem com
  *     estoque = 0 e com lote, vencimento e data_entrada NULL (esperado).
@@ -14,27 +22,36 @@ const { databaseName, getDatabases, UFS_ESTOQUE } = require('../config/settings'
  *   MIX-AL: 1 = AL, 4 = AL-FILIAL | MIX-SE: 1 = SE
  * O código 1 existe nos dois bancos: ao filtrar por empresa, informe também a uf.
  *
- * Filtros e paginação são aplicados POR FORA, sempre como parâmetros SQL.
- * Nomes de banco vêm de configuração validada por allowlist; nenhum texto da
- * requisição HTTP é interpolado.
+ * Produtos é ligado pelo CÓDIGO do produto, nunca pelo EAN. Vários lotes do
+ * mesmo produto continuam saindo em linhas separadas.
+ *
+ * Sem o filtro uf, as três filiais são lidas na mesma requisição e o tempo soma.
+ *
+ * Filtros e paginação são sempre parâmetros SQL. Nomes de banco vêm de
+ * configuração validada por allowlist; nenhum texto da requisição é interpolado.
  */
-function buildCte(dbAl, dbSe) {
+function buildBase(dbAl, dbSe) {
   databaseName(dbAl); databaseName(dbSe);
   const al = `[${dbAl}].dbo`, se = `[${dbSe}].dbo`;
 
   // Argumentos são constantes deste arquivo, nunca dados da requisição.
+  // O NOT EXISTS consulta a cópia #lotes, nunca a view de novo.
   const produtosSemLote = (empresa, uf, schema, planilha) => `
     UNION ALL
     SELECT ${empresa}, '${uf}', p.[Código], p.EAN, NULL, NULL, NULL, 0, 0
     FROM (SELECT DISTINCT [Código], EAN FROM ${schema}.${planilha}) p
-    WHERE NOT EXISTS (
-        SELECT 1 FROM ${schema}.View_EstoqueLote v
-        WHERE CAST(v.Empresa AS varchar(30)) = '${empresa}'
-          AND v.[Cod.Produto] = p.[Código])`;
+    WHERE (@uf IS NULL OR @uf = '${uf}')
+      AND NOT EXISTS (
+        SELECT 1 FROM #lotes l
+        WHERE l.UF = '${uf}' AND l.Produto = p.[Código])`;
 
   return `
-WITH base AS (
-    -- Lotes com saldo
+SET NOCOUNT ON;
+
+-- Etapa 1: a view é lida UMA vez, só para a empresa da UF pedida
+SELECT x.*
+INTO #lotes
+FROM (
     SELECT
         v.Empresa,
         CASE CAST(v.Empresa AS varchar(30))
@@ -46,18 +63,37 @@ WITH base AS (
         1 AS tem_lote
     FROM ${al}.View_EstoqueLote v
     WHERE CAST(v.Empresa AS varchar(30)) IN ('1', '4')
+      AND (@uf IS NULL
+           OR (@uf = 'AL' AND CAST(v.Empresa AS varchar(30)) = '1')
+           OR (@uf = 'AL-FILIAL' AND CAST(v.Empresa AS varchar(30)) = '4'))
 
     UNION ALL
     SELECT v.Empresa, 'SE', v.[Cod.Produto],
            v.EAN, v.Lote, v.Vencimento, v.[Data Entrada], v.Estoque, 1
     FROM ${se}.View_EstoqueLote v
     WHERE CAST(v.Empresa AS varchar(30)) = '1'
+      AND (@uf IS NULL OR @uf = 'SE')
+) x
+OPTION (RECOMPILE);
 
-    -- Produtos da planilha sem lote na view${produtosSemLote(1, 'AL', al, 'PlanilhaDadosPro01_MTZ_AL')}
+-- Etapa 2: lotes + produtos da planilha sem lote
+SELECT b.*
+INTO #base
+FROM (
+    SELECT Empresa, UF, Produto, EAN, Lote, Vencimento, [Data Entrada], Estoque, tem_lote
+    FROM #lotes${produtosSemLote(1, 'AL', al, 'PlanilhaDadosPro01_MTZ_AL')}
 ${produtosSemLote(4, 'AL-FILIAL', al, 'PlanilhaDadosPro01_FIL_AL')}
 ${produtosSemLote(1, 'SE', se, 'PlanilhaDadosPro01_SE')}
-),
-lotes AS (
+) b
+OPTION (RECOMPILE);
+`;
+}
+
+// Etapa 3: cadastros ligados sobre a #base, mais os filtros restantes.
+function buildCte(dbAl, dbSe) {
+  const al = `[${dbAl}].dbo`, se = `[${dbSe}].dbo`;
+  return `
+WITH lotes AS (
     SELECT
         nl.Empresa                                       AS empresa,
         nl.UF                                            AS uf,
@@ -80,13 +116,13 @@ lotes AS (
         COALESCE(pdpma.[PC.Custo], pdpfa.[PC.Custo], pdps.[PC.Custo])          AS pc_custo,
         COALESCE(pdpma.[% Custo ICM], pdpfa.[% Custo ICM], pdps.[% Custo ICM]) AS pct_custo_icm,
         COALESCE(pdpma.Tipo, pdpfa.Tipo, pdps.Tipo)      AS tipo
-    FROM base nl
+    FROM #base nl
 
-    -- Produtos e Fornecedor: MIX-AL para AL / AL-FILIAL, MIX-SE para SE
+    -- Produtos (pelo CÓDIGO) e Fornecedor: MIX-AL para AL / AL-FILIAL, MIX-SE para SE
     LEFT JOIN ${al}.Produtos p_al
-        ON p_al.codbarra_pro = nl.EAN AND nl.UF <> 'SE'
+        ON p_al.[${COL_CODIGO_PRODUTO}] = nl.Produto AND nl.UF <> 'SE'
     LEFT JOIN ${se}.Produtos p_se
-        ON p_se.codbarra_pro = nl.EAN AND nl.UF = 'SE'
+        ON p_se.[${COL_CODIGO_PRODUTO}] = nl.Produto AND nl.UF = 'SE'
     LEFT JOIN ${al}.Fornecedor f_al
         ON f_al.ID_for = p_al.fornec_pro AND nl.UF <> 'SE'
     LEFT JOIN ${se}.Fornecedor f_se
@@ -103,8 +139,7 @@ lotes AS (
 filtrado AS (
     SELECT l.*
     FROM lotes l
-    WHERE (@uf IS NULL OR l.uf = @uf)
-      AND (@empresa IS NULL OR CAST(l.empresa AS varchar(30)) = @empresa)
+    WHERE (@empresa IS NULL OR CAST(l.empresa AS varchar(30)) = @empresa)
       AND (@produto IS NULL OR CAST(l.codigo AS varchar(30)) = @produto)
       AND (@ean IS NULL OR CAST(l.ean AS varchar(30)) = @ean)
       AND (@lote IS NULL OR l.lote = @lote)
@@ -116,7 +151,7 @@ filtrado AS (
 }
 
 function buildLotesQuery(dbAl, dbSe) {
-  return `${buildCte(dbAl, dbSe)}
+  return `${buildBase(dbAl, dbSe)}${buildCte(dbAl, dbSe)}
 SELECT
     empresa, uf, codigo, ean, lote,
     CONVERT(varchar(10), vencimento_data, 23)               AS vencimento,
@@ -127,7 +162,8 @@ SELECT
     COUNT(*) OVER()                                         AS total_registros
 FROM filtrado
 ORDER BY uf, empresa, codigo, ean, lote, vencimento_data, data_entrada_data, estoque
-OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;
+OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
+OPTION (RECOMPILE);
 `;
 }
 
@@ -137,7 +173,7 @@ OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;
  * Janelas de vencimento são cumulativas a partir de hoje: 30 ⊂ 60 ⊂ 90 dias.
  */
 function buildResumoQuery(dbAl, dbSe) {
-  return `${buildCte(dbAl, dbSe)},
+  return `${buildBase(dbAl, dbSe)}${buildCte(dbAl, dbSe)},
 hoje AS (SELECT CAST(GETDATE() AS date) AS d)
 SELECT
     f.uf, f.empresa,
@@ -161,7 +197,8 @@ SELECT
 FROM filtrado f
 CROSS JOIN hoje h
 GROUP BY f.uf, f.empresa
-ORDER BY f.uf, f.empresa;
+ORDER BY f.uf, f.empresa
+OPTION (RECOMPILE);
 `;
 }
 
